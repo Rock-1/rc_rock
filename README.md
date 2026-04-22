@@ -184,10 +184,12 @@
 | **400 / 422 参数错误** | status=400/422 | **不重试**，直接 DLQ | 不适用 | 立即 DLQ，触发告警（参数问题是配置或代码 bug，重试不会让它变对） |
 | **401 / 403 鉴权错误** | status=401/403 | **不重试**，DLQ + 告警 P1 | 不适用 | 立即 DLQ；鉴权问题是运维问题，重试无用 |
 | **404** | status=404 | **不重试**（默认），DLQ | 不适用 | 立即 DLQ |
-| **2xx 但 body 非标准成功** | 需要供应商按约定返回某字段，未命中 | **视同 4xx，不重试** | 不适用 | DLQ + 告警（这是供应商契约问题，自动重试无益） |
-| **2xx 成功** | status=2xx 且契约满足 | 标记 succeeded | - | 结束 |
+| **2xx 但 body 非标准成功** | 需要供应商按约定返回某字段，未命中（契约校验接口） | **视同 4xx，不重试** | 不适用 | DLQ + 告警（这是供应商契约问题，自动重试无益） |
+| **2xx 成功** | status=2xx（MVP 默认契约：任何 2xx 都算成功） | 标记 succeeded | - | 结束 |
 
-**实现上的关键约束**：这张表不是散落在代码各处的 `if`，它是一个集中注册的 decision table（`src/dispatcher/retry-policy.ts`），每个 provider 可以选择默认表或者覆盖特定行（比如某个 404 在该供应商语义下等价于"已处理"）。这让新增 provider 不用改决策代码。
+**实现上的关键约束**：这张表不是散落在代码各处的 `if`，它是一个集中注册的 decision table（`src/dispatcher/retry-policy.ts`），`ErrorKind` 枚举完整覆盖了上表每一行。
+
+**MVP 范围说明**：decision 函数本身已支持 `2xx_contract_fail` 这一路径；但"如何判定 2xx 的 body 契约"这件事（按 provider 配置不同字段）**未在 MVP 实现**——dispatch-task 目前把任何 2xx 直接标记为 `succeeded`。同样，"per-provider 覆盖某一行"（例如某供应商把 404 等价于成功）也只是占位，`retry-policy.decide` 当前没接收 provider-specific 的覆盖参数。这是一条**明确的扩展点**，不是一条已交付的能力——评审如果追问，我不藏。
 
 ### 4.4 慢供应商隔离：per-provider worker pool
 
@@ -231,7 +233,9 @@
 - 自研 schema-based 映射 DSL——典型 AI 过度设计
 - 代码里每个 provider 写一个 adapter class——能配置就不要写代码
 
-**为什么**：90% 的供应商差异可以通过 URL 模板 + Header map + Body 模板覆盖。剩下的 10% 由 `custom_adapter` 字段指定一个 provider-specific 插件文件。插件是逃生口，不是常规路径。
+**为什么**：90% 的供应商差异可以通过 URL 模板 + Header map + Body 模板覆盖。
+
+**关于剩下的 10%**：`providers` 表预留了 `custom_adapter` 字段作为扩展位，目的是未来接入一个按 provider 加载 JS 模块的插件机制——但 **MVP 未实现插件加载器**。这是"扩展点已就位、实现待补"的状态，在真正遇到需要插件的供应商时再做。在 README 里把这个讲明白，比留一个"看似可扩展"的字段更诚实。
 
 ### 4.7 观测性：三个维度按业务视角设计
 
@@ -240,12 +244,15 @@
 | 问题 | 谁问 | 怎么回答 |
 |---|---|---|
 | "我 10 分钟前提交的那条通知发出去了没？" | 业务方 | `GET /v1/notifications/{idempotency_key}` 返回完整时间线（created_at / first_attempt_at / last_attempt_at / status / attempts / last_error） |
-| "某供应商现在健康吗？" | 运维 / SRE | `/metrics` 暴露 `rc_rock_provider_success_rate{provider="..."}` |
-| "现在有多少积压？" | 运维 | `rc_rock_queue_depth{provider="...",status="..."}` |
+| "某供应商现在健康吗？" | 运维 / SRE | 基于 `rc_rock_notifications_total{provider,status}` 在 Prometheus 里用 PromQL 推导成功率：`sum(rate(rc_rock_notifications_total{status="succeeded"}[5m])) by (provider) / sum(rate(rc_rock_notifications_total[5m])) by (provider)`。另暴露 `rc_rock_provider_soft_paused{provider}` 直接看是否被熔断 |
+| "现在有多少积压？" | 运维 | `rc_rock_queue_depth{provider,status}`（scrape 时按 provider × status 查 `SELECT COUNT(*)`） |
 | "某条失败了，为什么？" | 开发 | 结构化日志按 `trace_id` + `idempotency_key` 可定位；日志包含请求的 URL / status / 关键 header（body 脱敏） |
-| "系统在变慢，是谁拖的？" | SRE | p99 latency per provider（每供应商独立分布） |
+| "系统在变慢，是谁拖的？" | SRE | `rc_rock_dispatch_duration_seconds_bucket{provider,le=...}` 直方图（bucket 分布 0.1/0.25/0.5/1/2.5/5/10/30s），p99 通过 `histogram_quantile(0.99, ...)` 推 |
+| "某供应商返回了什么状态码？" | SRE / 开发 | `rc_rock_http_status{provider,status}` counter |
 
-日志脱敏：body 中的 PII 字段（email / phone / 身份证 / card number）只保留哈希或末四位。这个脱敏配置放 `providers.log_redact_paths` 字段，支持 JSONPath，不硬编码。
+**说明**：`/metrics` 直接暴露的是"原子指标"（total、histogram、gauge），**成功率与 p99 不是直接指标**——由 Prometheus 在查询时用 PromQL 推。这是刻意选择：直接暴露派生指标会带来"用哪个时间窗"这种不该系统做的决策。
+
+日志脱敏：body 中的 PII 字段（email / phone / 身份证 / card number）只保留哈希或末四位。这个脱敏配置放 `providers.log_redact_paths` 字段，支持 JSONPath 的**常用子集**（点分路径和数组索引），不硬编码。
 
 ---
 
@@ -406,7 +413,7 @@ CREATE VIEW dead_letters AS
 - SKIP LOCKED 带来的锁竞争在 `concurrency × provider_count` 小于数据库连接池（默认 50）时几乎无感
 - 假设每条通知最终平均 1.5 次尝试（一次首发 + 50% 需要重试），则每 1K 入站 QPS 对应 1.5K 次 HTTP 出站
 
-结论：**单机 Postgres + 单 Node 进程可以支撑持续 500-1000 QPS 入站**，日均约 4000 万-8000 万条通知。对绝大多数"企业内部服务"来说绰绰有余。
+**推算结论**（保守估算，MVP 未做压测验证）：单机 Postgres + 单 Node 进程理论上可支撑 500-1000 QPS 入站，日均 4000 万-8000 万条通知。真实值需要压测证明——这是 MVP 明确的验证缺口，以下 §8.2 的"演进信号"触发前，应该先补一次真实压测来确认数字。
 
 ### 8.2 触发演进的信号（不是想演进就演进）
 
@@ -419,21 +426,25 @@ CREATE VIEW dead_letters AS
 | 单 provider 积压 > 10 万 | 持续一周 | 该 provider 独占物理队列（比如独立的 Redis List） |
 | 跨团队复用需求出现 | 产品/架构决策 | 引入 Kafka，把"出站通知事件"作为事件源广播 |
 
-### 8.3 MQ 迁移接口如何预留
+### 8.3 MQ 迁移接口如何预留（诚实版）
 
-我的 dispatcher 代码里只依赖一个 interface（`src/db/queue.ts`）：
+当前 `src/db/queue.ts` 把**出队**这一高频热路径抽象成了 interface：
 
 ```ts
-interface TaskQueue {
-  enqueue(task: Task): Promise<void>;
-  dequeueBatch(providerId: string, limit: number): Promise<Task[]>;
-  markCompleted(taskId: number): Promise<void>;
-  markFailed(taskId: number, err: Err, nextRetryAt: Date): Promise<void>;
-  markDead(taskId: number, err: Err): Promise<void>;
+export interface TaskQueue {
+  dequeueBatch(providerId: string, limit: number): Promise<Notification[]>;
 }
 ```
 
-当前实现是 `PostgresTaskQueue`。未来切到 Kafka，只写一个 `KafkaTaskQueue` 实现同一 interface。业务逻辑、dispatcher、API 层一行都不用改。这是我所谓的"不绑死"的具体落地。
+迁移到 MQ（比如 Kafka）时，**不是"只换一个文件"**——这句话我原本写得太满，实际情况是：
+
+1. TaskQueue interface 需要**扩展**：加入 `enqueue / markCompleted / markFailed / markDead`（当前这些逻辑分散在 `src/db/notifications.ts` 的 `insertIdempotent` 与状态迁移函数里）
+2. 把 `notifications.ts` 里的入队/状态迁移调用点改为依赖 TaskQueue interface
+3. 再新写一个 `KafkaTaskQueue` 实现
+
+所以真实状态是：**出队已经隔离好了（切换 dequeue 实现无需改 dispatcher），入队与状态迁移没隔离**。这是 MVP 的取舍——出队是性能和语义最敏感的部分（SKIP LOCKED 的具体行锁行为会泄漏到调用方），所以先抽象它；入队和状态迁移当前和 Postgres 的事务语义耦合得更紧（比如 insertIdempotent 用了 `ON CONFLICT`），强行抽象反而会把接口设计得很难用。
+
+未来真要迁 MQ，这一节就是 kick-off meeting 的 checklist——而不是"改一行就完事"。
 
 ---
 
