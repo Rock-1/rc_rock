@@ -1,5 +1,7 @@
 # rc_rock: 内部 HTTP 通知中继服务（MVP）
 
+[![CI](https://github.com/Rock-1/rc_rock/actions/workflows/ci.yml/badge.svg)](https://github.com/Rock-1/rc_rock/actions/workflows/ci.yml)
+
 > 一个"尽可能可靠地把业务系统的通知请求送达外部供应商 API"的内部服务。
 >
 > 本仓库是一个 MVP，交付重点是**工程判断与取舍**，不是功能完备性。
@@ -10,7 +12,9 @@
 
 阅读顺序建议：先看 [§1 我对问题的理解](#1-我对问题的理解) 和 [§2 系统边界](#2-系统边界)，这两节决定了后面所有设计的合理性。然后可以挑 [§5 坏日子叙事](#5-坏日子叙事) 先看——那是我最想让你看到的一节。
 
-与本 README 配套的还有 [`AI_USAGE.md`](./AI_USAGE.md)，记录了我在完成这份作业过程中如何使用 AI，哪些建议我没有采纳，以及为什么。
+配套文档：
+- [`AI_USAGE.md`](./AI_USAGE.md) — AI 使用说明（在哪里帮到我 / 哪些建议未采纳 / 哪些是我自己拍板）
+- [`docs/RUNBOOK.md`](./docs/RUNBOOK.md) — 运维手册（告警对应的诊断流程、SQL、操作规程），是对 §5 坏日子叙事的操作化版本
 
 ---
 
