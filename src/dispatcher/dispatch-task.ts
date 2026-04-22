@@ -1,12 +1,28 @@
 import { classifyCaughtError, classifyHttpResult } from '../lib/errors.js';
 import { logger, redactByPaths } from '../lib/logger.js';
 import type { DispatchError, Notification, Provider } from '../lib/types.js';
-import { markDead, markRetrying, markSucceeded } from '../db/notifications.js';
+import {
+  markDead as defaultMarkDead,
+  markRetrying as defaultMarkRetrying,
+  markSucceeded as defaultMarkSucceeded,
+} from '../db/notifications.js';
 import { dispatchHttpRequest } from './http-client.js';
 import type { ProviderCircuit } from './circuit.js';
 import { metricsRegistry } from './metrics.js';
 import { decideRetry } from './retry-policy.js';
 import { renderBody, renderHeaders, renderUrl } from './template.js';
+
+export interface NotificationRepo {
+  markSucceeded(id: number): Promise<unknown>;
+  markRetrying(id: number, nextRetryAt: Date, lastError: Record<string, unknown>): Promise<unknown>;
+  markDead(id: number, lastError: Record<string, unknown>): Promise<unknown>;
+}
+
+const defaultRepo: NotificationRepo = {
+  markSucceeded: defaultMarkSucceeded,
+  markRetrying: defaultMarkRetrying,
+  markDead: defaultMarkDead,
+};
 
 function buildLastError(error: DispatchError): Record<string, unknown> {
   return {
@@ -23,7 +39,9 @@ export async function dispatchTask(params: {
   notification: Notification;
   provider: Provider;
   circuit: ProviderCircuit;
+  repo?: NotificationRepo;
 }): Promise<void> {
+  const repo = params.repo ?? defaultRepo;
   const startedAt = Date.now();
   const url = renderUrl(params.provider, params.notification.payload);
   const headers = renderHeaders(params.provider, params.notification.payload);
@@ -58,26 +76,30 @@ export async function dispatchTask(params: {
     );
 
     if (decision.kind === 'succeeded') {
-      await markSucceeded(params.notification.id);
+      await repo.markSucceeded(params.notification.id);
       params.circuit.recordSuccess(params.provider.id);
       return;
     }
 
     if (decision.kind === 'retry') {
-      await markRetrying(
+      await repo.markRetrying(
         params.notification.id,
         new Date(Date.now() + decision.delayMs),
         buildLastError(classifiedError),
       );
     } else {
-      await markDead(params.notification.id, buildLastError(classifiedError));
+      const deadReason = classifiedError.reason ?? decision.reason;
+      await repo.markDead(params.notification.id, {
+        ...buildLastError(classifiedError),
+        reason: deadReason,
+      });
       logger.error({
         trace_id: params.notification.traceId,
         idempotency_key: params.notification.idempotencyKey,
         provider_id: params.provider.id,
         alert_severity:
           classifiedError.statusCode === 401 || classifiedError.statusCode === 403 ? 'P1' : 'P2',
-        reason: classifiedError.reason ?? 'max_attempts_exceeded',
+        reason: deadReason,
       }, 'notification_dead_lettered');
     }
 
