@@ -1,0 +1,20 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: rc_rock
+      POSTGRES_PASSWORD: rc_rock
+      POSTGRES_DB: rc_rock
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./sql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rc_rock -d rc_rock"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+
+volumes:
+  pg_data:
